@@ -1,6 +1,7 @@
 import SwiftUI
 import PhotosUI
 import AVKit
+import MediaPlayer
 import Network
 import UniformTypeIdentifiers
 
@@ -122,6 +123,7 @@ func localIP() -> String? {
 
 struct DLNA: Hashable {
     let name: String, control: URL
+    let rendering: URL?
 
     /// Unicast search of each address, so no multicast entitlement is needed.
     static func search(_ hosts: [String]) async -> [DLNA] {
@@ -166,7 +168,9 @@ struct DLNA: Hashable {
             guard let service = xml.components(separatedBy: "</service>").first(where: { $0.contains("service:AVTransport:") }),
                   let path = tag("controlURL", service),
                   let control = URL(string: path, relativeTo: url)?.absoluteURL else { continue }
-            result.append(DLNA(name: tag("friendlyName", xml) ?? url.host ?? "DLNA device", control: control))
+            let volumePath = xml.components(separatedBy: "</service>").first { $0.contains("service:RenderingControl:") }.flatMap { tag("controlURL", $0) }
+            let rendering = volumePath.flatMap { URL(string: $0, relativeTo: url)?.absoluteURL }
+            result.append(DLNA(name: tag("friendlyName", xml) ?? url.host ?? "DLNA device", control: control, rendering: rendering))
         }
         return result
     }
@@ -182,12 +186,13 @@ struct DLNA: Hashable {
     }
 
     @discardableResult
-    func send(_ action: String, _ args: String = "") async throws -> String {
-        var r = URLRequest(url: control, timeoutInterval: 8)
+    func send(_ action: String, _ args: String = "", service: String = "AVTransport") async throws -> String {
+        guard let address = service == "AVTransport" ? control : rendering else { throw URLError(.unsupportedURL) }
+        var r = URLRequest(url: address, timeoutInterval: 8)
         r.httpMethod = "POST"
         r.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
-        r.setValue("\"urn:schemas-upnp-org:service:AVTransport:1#\(action)\"", forHTTPHeaderField: "SOAPACTION")
-        r.httpBody = Data("<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:\(action) xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\"><InstanceID>0</InstanceID>\(args)</u:\(action)></s:Body></s:Envelope>".utf8)
+        r.setValue("\"urn:schemas-upnp-org:service:\(service):1#\(action)\"", forHTTPHeaderField: "SOAPACTION")
+        r.httpBody = Data("<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:\(action) xmlns:u=\"urn:schemas-upnp-org:service:\(service):1\"><InstanceID>0</InstanceID>\(args)</u:\(action)></s:Body></s:Envelope>".utf8)
         let (data, response) = try await URLSession.shared.data(for: r)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         return String(decoding: data, as: UTF8.self)
@@ -211,6 +216,7 @@ final class Cast: @unchecked Sendable {
     private var pending: [String: Any]?
     var onStatus: (@MainActor @Sendable (Double, Double?, Bool) -> Void)?
     var onError: (@MainActor @Sendable () -> Void)?
+    var onVolume: (@MainActor @Sendable (Double) -> Void)?
     private let base = "urn:x-cast:com.google.cast."
 
     init(_ endpoint: NWEndpoint, url: String, media: Media) {
@@ -243,6 +249,8 @@ final class Cast: @unchecked Sendable {
         guard let mediaSession, let transport else { return }
         send("media", extra.merging(["type": type, "mediaSessionId": mediaSession]) { a, _ in a }, to: transport)
     }
+
+    func setVolume(_ level: Double) { send("receiver", ["type": "SET_VOLUME", "volume": ["level": level]]) }
 
     func close() {
         if let session { send("receiver", ["type": "STOP", "sessionId": session]) }
@@ -305,6 +313,10 @@ final class Cast: @unchecked Sendable {
         switch type {
         case "PING": send("tp.heartbeat", ["type": "PONG"])
         case "RECEIVER_STATUS":
+            if let v = (json["status"] as? [String: Any])?["volume"] as? [String: Any], let level = v["level"] as? Double {
+                let cb = onVolume
+                Task { @MainActor in cb?(level) }
+            }
             guard transport == nil,
                   let apps = (json["status"] as? [String: Any])?["applications"] as? [[String: Any]],
                   let app = apps.first(where: { $0["appId"] as? String == "CC1AD845" }),
@@ -346,6 +358,8 @@ struct Device: Identifiable, Hashable {
     var scanning = false
     var busy = false
     var seeking = false
+    var volume: Double?
+    var adjusting = false
     var message: String?
     private let server = Server()
     private var cast: Cast?
@@ -407,6 +421,10 @@ struct Device: Identifiable, Hashable {
                     playing = p
                 }
                 c.onError = { [weak self] in self?.message = "The device couldn’t play this. Try MP4, MP3 or JPEG." }
+                c.onVolume = { [weak self] level in
+                    guard let self, !adjusting else { return }
+                    volume = level
+                }
                 cast = c; playing = true
             case .dlna(let d):
                 busy = true
@@ -414,6 +432,8 @@ struct Device: Identifiable, Hashable {
                     do { try await d.load(url, media); playing = true }
                     catch { if !Task.isCancelled { message = "The TV rejected this file." } }
                     busy = false
+                    if let x = try? await d.send("GetVolume", "<Channel>Master</Channel>", service: "RenderingControl"),
+                       !Task.isCancelled, let v = DLNA.tag("CurrentVolume", x).flatMap({ Double($0) }) { volume = v / 100 }
                     while !Task.isCancelled {
                         try? await Task.sleep(for: .seconds(1))
                         guard let x = try? await d.send("GetPositionInfo"), !Task.isCancelled else { continue }
@@ -448,12 +468,20 @@ struct Device: Identifiable, Hashable {
         } else { cast?.control("SEEK", ["currentTime": time]); seeking = false }
     }
 
+    func applyVolume() {
+        adjusting = false
+        guard let volume else { return }
+        if case .dlna(let d) = device?.kind {
+            Task { _ = try? await d.send("SetVolume", "<Channel>Master</Channel><DesiredVolume>\(Int((volume * 100).rounded()))</DesiredVolume>", service: "RenderingControl") }
+        } else { cast?.setVolume(volume) }
+    }
+
     func stop() {
         poll?.cancel()
         if case .dlna(let d) = device?.kind { Task { _ = try? await d.send("Stop") } }
         cast?.close(); cast = nil
         player?.pause(); player = nil
-        device = nil; time = 0; duration = 0; playing = false; busy = false; seeking = false
+        device = nil; time = 0; duration = 0; playing = false; busy = false; seeking = false; volume = nil; adjusting = false
         UIApplication.shared.isIdleTimerDisabled = false
     }
 }
@@ -482,6 +510,15 @@ struct RoutePicker: UIViewRepresentable {
     func updateUIView(_ v: AVRoutePickerView, context: Context) {}
 }
 
+struct SystemVolume: UIViewRepresentable {
+    func makeUIView(context: Context) -> MPVolumeView {
+        let v = MPVolumeView()
+        v.tintColor = UIColor(Color.clay)
+        return v
+    }
+    func updateUIView(_ v: MPVolumeView, context: Context) {}
+}
+
 struct ContentView: View {
     @State private var model = Model()
     @State private var photo: PhotosPickerItem?
@@ -491,13 +528,14 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 20) {
-            Text("Cast").font(.system(.largeTitle, design: .serif)).frame(maxWidth: .infinity, alignment: .leading)
+            Text("Cast").font(.system(.largeTitle, design: .rounded, weight: .heavy)).frame(maxWidth: .infinity, alignment: .leading)
             preview.frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.card, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
             Text(model.message ?? model.media?.name ?? "Choose something to cast")
                 .lineLimit(2).multilineTextAlignment(.center)
             if model.device != nil { controls.transition(.move(edge: .bottom).combined(with: .opacity)) }
             if model.player != nil {
+                SystemVolume().frame(height: 34)
                 HStack {
                     Text("Speakers and AirPlay"); RoutePicker().frame(width: 44, height: 44)
                     Button("Stop") { model.stop() }
@@ -516,6 +554,9 @@ struct ContentView: View {
         .padding(20)
         .background(Color.paper.ignoresSafeArea())
         .tint(.clay)
+        .fontDesign(.rounded)
+        .fontWeight(.semibold)
+        .buttonBorderShape(.capsule)
         .animation(.spring(duration: 0.4, bounce: 0.15), value: model.media)
         .animation(.spring(duration: 0.4, bounce: 0.15), value: model.device)
         .task(id: photo) {
@@ -533,7 +574,7 @@ struct ContentView: View {
                 catch { model.message = "Couldn’t open that file." }
             }
         }
-        .sheet(isPresented: $devices) { sheet.presentationDetents([.medium, .large]).tint(.clay) }
+        .sheet(isPresented: $devices) { sheet.presentationDetents([.medium, .large]).tint(.clay).fontDesign(.rounded) }
     }
 
     @ViewBuilder private var preview: some View {
@@ -564,6 +605,15 @@ struct ContentView: View {
                 }
                 Button { model.stop() } label: { Image(systemName: "stop.fill") }
             }.font(.title)
+            if model.volume != nil {
+                HStack {
+                    Image(systemName: "speaker.fill")
+                    Slider(value: Binding(get: { model.volume ?? 0 }, set: { model.volume = $0 }), in: 0...1) { editing in
+                        if editing { model.adjusting = true } else { model.applyVolume() }
+                    }
+                    Image(systemName: "speaker.wave.3.fill")
+                }
+            }
         }
     }
 
