@@ -1,0 +1,14 @@
+name: Build IPA
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: bash build.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: CastApp
+          path: CastApp.ipa
