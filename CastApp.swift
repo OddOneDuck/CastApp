@@ -105,10 +105,11 @@ final class Server: @unchecked Sendable {
 
 func localIP() -> String? {
     var list: UnsafeMutablePointer<ifaddrs>?
-    guard getifaddrs(&list) == 0 else { return nil }
+    guard getifaddrs(&list) == 0, let first = list else { return nil }
     defer { freeifaddrs(list) }
-    for p in sequence(first: list, next: { $0?.pointee.ifa_next }) {
-        guard let i = p?.pointee, let a = i.ifa_addr, a.pointee.sa_family == UInt8(AF_INET),
+    for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
+        let i = p.pointee
+        guard let a = i.ifa_addr, a.pointee.sa_family == UInt8(AF_INET),
               String(cString: i.ifa_name) == "en0" else { continue }
         var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
         getnameinfo(a, socklen_t(a.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
@@ -334,12 +335,22 @@ struct Device: Identifiable, Hashable {
 }
 
 @MainActor @Observable final class Model {
-    var media: Media?, device: Device?, player: AVPlayer?
-    var casts: [Device] = [], dlnas: [Device] = []
-    var time = 0.0, duration = 0.0, playing = false, scanning = false, busy = false, seeking = false
+    var media: Media?
+    var device: Device?
+    var player: AVPlayer?
+    var casts: [Device] = []
+    var dlnas: [Device] = []
+    var time = 0.0
+    var duration = 0.0
+    var playing = false
+    var scanning = false
+    var busy = false
+    var seeking = false
     var message: String?
     private let server = Server()
-    private var cast: Cast?, browser: NWBrowser?, poll: Task<Void, Never>?
+    private var cast: Cast?
+    private var browser: NWBrowser?
+    private var poll: Task<Void, Never>?
 
     func scan(manual: String = "") {
         if browser == nil {
@@ -363,8 +374,9 @@ struct Device: Identifiable, Hashable {
             hosts = (1...254).map { "\(prefix).\($0)" }
         }
         scanning = true
+        let targets = hosts
         Task {
-            let found = await DLNA.search(hosts).map { Device(name: $0.name, kind: .dlna($0)) }
+            let found = await DLNA.search(targets).map { Device(name: $0.name, kind: .dlna($0)) }
             dlnas = Array(Set(dlnas + found))
             scanning = false
         }
